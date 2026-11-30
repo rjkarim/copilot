@@ -15,6 +15,7 @@ type Row = {
 type Bucket = { start: Date; label: string; completed: number };
 
 const RANGES = [
+  { key: "1h", label: "Last hour", hours: 1, bucket: "5min" },
   { key: "24h", label: "Last 24 hours", hours: 24, bucket: "hour" },
   { key: "7d", label: "Last 7 days", hours: 24 * 7, bucket: "day" },
   { key: "30d", label: "Last 30 days", hours: 24 * 30, bucket: "day" },
@@ -62,7 +63,10 @@ export default function Stats() {
     };
   }, [rangeKey, kind]);
 
-  const days = range.hours / 24;
+  // "Last hour" shows what really happened in that hour; longer ranges are averaged per 24 hours.
+  const lastHour = range.hours === 1;
+  const days = lastHour ? 1 : range.hours / 24;
+  const per = lastHour ? "in the last hour" : "per 24 h";
   const sum = (k: keyof Row) => (rows ?? []).reduce((n, r) => n + Number(r[k]), 0);
   const completed = sum("completed");
   const sites = rows?.length ?? 0;
@@ -70,13 +74,13 @@ export default function Stats() {
   const tiles = [
     kind === "new"
       ? {
-          label: "Articles per website per 24 h",
+          label: `Articles per website ${per}`,
           value: sites > 0 ? completed / sites / days : null,
           format: perDay,
           note: `${num(completed)} articles on ${sites} website${sites === 1 ? "" : "s"}`,
         }
       : {
-          label: days === 1 ? "Posts updated in 24 h" : "Posts updated per 24 h",
+          label: lastHour ? "Posts updated in the last hour" : days === 1 ? "Posts updated in 24 h" : "Posts updated per 24 h",
           value: rows ? completed / days : null,
           format: perDay,
           note: `${num(completed)} updated, ${num(sum("failed"))} failed`,
@@ -143,12 +147,12 @@ export default function Stats() {
       </div>
 
       <Card className="p-5">
-        <div className="text-sm font-semibold">{kind === "new" ? "Articles completed" : "Posts updated"} per {range.bucket}</div>
+        <div className="text-sm font-semibold">{kind === "new" ? "Articles completed" : "Posts updated"} per {range.bucket === "5min" ? "5 minutes" : range.bucket}</div>
         <Timeline buckets={buckets} noun={noun} />
       </Card>
 
       <div className="grid gap-4 md:grid-cols-2">
-        <BarList title={kind === "new" ? "Articles per 24 hours" : "Posts updated per 24 hours"}
+        <BarList title={`${kind === "new" ? "Articles" : "Posts updated"} ${lastHour ? "in the last hour" : "per 24 hours"}`}
           rows={perSite.map((s) => ({ name: s.name, value: s.perDay }))} format={perDay} />
         <BarList title={`Avg time per ${noun}`} rows={perSite.map((s) => ({ name: s.name, value: s.seconds }))} format={duration} />
         <BarList title={`Avg words per ${noun}`} rows={perSite.map((s) => ({ name: s.name, value: s.words }))} format={num} />
@@ -162,7 +166,7 @@ export default function Stats() {
               <th className="px-4 py-2.5">Website</th>
               <th className="px-3 py-2.5 text-right">Completed</th>
               <th className="px-3 py-2.5 text-right">Failed</th>
-              <th className="px-3 py-2.5 text-right">Per 24 h</th>
+              <th className="px-3 py-2.5 text-right">{lastHour ? "Last hour" : "Per 24 h"}</th>
               <th className="px-3 py-2.5 text-right">Avg words</th>
               <th className="px-3 py-2.5 text-right">Avg tokens</th>
               <th className="px-4 py-2.5 text-right">Avg time</th>
@@ -193,11 +197,11 @@ export default function Stats() {
   );
 }
 
-/** Every hour (or day) of the range, including the empty ones, oldest first. */
-function fillBuckets(data: { bucket_start: string; completed: number }[], bucket: "hour" | "day", hours: number): Bucket[] {
-  const step = bucket === "hour" ? 3600_000 : 86400_000;
+/** Every 5 minutes, hour or day of the range, including the empty ones, oldest first. */
+function fillBuckets(data: { bucket_start: string; completed: number }[], bucket: "5min" | "hour" | "day", hours: number): Bucket[] {
+  const step = bucket === "5min" ? 300_000 : bucket === "hour" ? 3600_000 : 86400_000;
   const counts = new Map(data.map((d) => [new Date(d.bucket_start).getTime(), d.completed]));
-  const last = Math.floor(Date.now() / step) * step; // buckets are cut on UTC hours / days, like the database
+  const last = Math.floor(Date.now() / step) * step; // buckets are cut on UTC boundaries, like the database
   const out: Bucket[] = [];
   for (let i = Math.round((hours * 3600_000) / step) - 1; i >= 0; i--) {
     const start = new Date(last - i * step);
@@ -205,9 +209,9 @@ function fillBuckets(data: { bucket_start: string; completed: number }[], bucket
       start,
       completed: counts.get(start.getTime()) ?? 0,
       label:
-        bucket === "hour"
-          ? start.toLocaleTimeString([], { hour: "numeric" })
-          : start.toLocaleDateString([], { month: "short", day: "numeric", timeZone: "UTC" }),
+        bucket === "day"
+          ? start.toLocaleDateString([], { month: "short", day: "numeric", timeZone: "UTC" })
+          : start.toLocaleTimeString([], bucket === "hour" ? { hour: "numeric" } : { hour: "numeric", minute: "2-digit" }),
     });
   }
   return out;
