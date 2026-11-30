@@ -3,8 +3,9 @@ import {
   addAmazonAccount, AMAZON_VERSIONS, clearHistoryForAll, loadAmazonAccounts, saveSleepForAll, supabase, testConnection, useSession, type AmazonAccount,
 } from "../lib";
 import { Button, Card, ConfirmDialog, Field, Input, Notice, Select, type ConfirmRequest } from "../ui";
+import BackupModels, { isResting, ModelInput, PresetButtons } from "./AiModels";
 
-type Saved = { openai_model: string; openai_base_url: string; has_openai_key: boolean; openai_key_hint: string | null };
+type Saved = { openai_model: string; openai_base_url: string; has_openai_key: boolean; openai_key_hint: string | null; main_limited_at: string | null };
 const DEFAULT_BASE = "https://api.openai.com/v1";
 
 export default function Settings() {
@@ -31,7 +32,7 @@ export default function Settings() {
 
   async function load() {
     const { data, error } = await supabase.from("settings")
-      .select("openai_model,openai_base_url,has_openai_key,openai_key_hint").maybeSingle();
+      .select("openai_model,openai_base_url,has_openai_key,openai_key_hint,main_limited_at").maybeSingle();
     if (error || !data) {
       return setMsg({ kind: "error", text: error?.message ?? "Settings row not found. Run the database setup SQL (README.md)." });
     }
@@ -55,7 +56,7 @@ export default function Settings() {
     };
     if (openaiKey.trim()) patch.openai_api_key = openaiKey.trim();
     // New AI settings (another key, model or provider): lift the "provider limit reached" pause so writing is tried again.
-    Object.assign(patch, { ai_paused_at: null, ai_pause_message: null });
+    Object.assign(patch, { ai_paused_at: null, ai_pause_message: null, main_limited_at: null, main_limit_message: null });
     const { error } = await supabase.from("settings").update(patch).eq("user_id", session.user.id);
     setBusy(false);
     if (error) return setMsg({ kind: "error", text: error.message });
@@ -76,16 +77,18 @@ export default function Settings() {
 
       <Card className="space-y-4 p-5">
         <div className="flex items-center justify-between">
-          <h2 className="font-semibold">AI article writer</h2>
+          <h2 className="font-semibold">Main AI model</h2>
           {saved?.has_openai_key ? (
             <span className="text-xs font-medium text-emerald-600">
               ● Saved{saved.openai_key_hint ? ` · key ends in ${saved.openai_key_hint}` : ""}
+              {isResting(saved.main_limited_at) && <span className="text-amber-600"> · limit reached</span>}
             </span>
           ) : (
             <span className="text-xs font-medium text-amber-600">● Not set</span>
           )}
         </div>
-        <Field label="API base URL" hint="OpenAI: https://api.openai.com/v1 — or the address of any OpenAI-compatible provider">
+        <PresetButtons onPick={(b, m) => { setBaseUrl(b); setModel(m); }} />
+        <Field label="API base URL" hint="OpenAI, Meta (https://api.meta.ai/v1) or any OpenAI-compatible provider">
           <Input type="url" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} required pattern="https://.*" />
         </Field>
         <Field label="API key" hint="The key from the provider above">
@@ -93,7 +96,7 @@ export default function Settings() {
             placeholder={saved?.has_openai_key ? `•••••••• ${saved.openai_key_hint ?? ""} (saved)` : "sk-..."} />
         </Field>
         <Field label="Model" hint="The exact model name your provider uses, e.g. gpt-4o-mini or openai/gpt-6-luna">
-          <Input value={model} onChange={(e) => setModel(e.target.value)} />
+          <ModelInput base={baseUrl} value={model} onChange={setModel} />
         </Field>
         <div className="space-y-2">
           <Button type="button" variant="ghost" onClick={runTest} disabled={test === "testing"}>
@@ -105,6 +108,7 @@ export default function Settings() {
 
       <Button type="submit" disabled={busy}>{busy ? "Saving…" : "Save settings"}</Button>
     </form>
+    <BackupModels userId={session.user.id} />
     <SleepForAll />
     <ProductsForAll />
     <AmazonAccounts />
