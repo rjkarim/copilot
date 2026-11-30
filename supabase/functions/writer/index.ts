@@ -38,22 +38,7 @@ async function ownSite(id: unknown, userId: string, columns = "*"): Promise<Row 
   return data as Row | null;
 }
 /** A tiny request of the same kind the writer sends; throws the provider's error if it does not answer. */
-const PING = ["Reply with one JSON object only.", 'Return exactly this JSON: {"ok": true}'] as const;
-/** The user's settings plus every AI model they saved: the main one first, then the backups. */
-async function aiConfig(userId: string): Promise<Row | null> {
-  const [{ data: settings }, { data: backups }] = await Promise.all([
-    admin.from("settings").select("*").eq("user_id", userId).maybeSingle(),
-    admin.from("ai_models").select("*").eq("user_id", userId).order("created_at"),
-  ]);
-  if (!settings) return null;
-  const main = { ...settings, id: null, limited_at: settings.main_limited_at };
-  return {
-    ...settings,
-    _models: [main, ...(backups ?? []).map((m: Row) => ({
-      id: m.id, openai_base_url: m.base_url, openai_api_key: m.api_key, openai_model: m.model, limited_at: m.limited_at,
-    }))],
-  };
-}
+const pingAI = (cfg: Row) => askOpenAI(cfg, "Reply with one JSON object only.", 'Return exactly this JSON: {"ok": true}');
 
 Deno.serve(async (req) => {
   if (req.method === "OPTIONS") return new Response("ok", { headers: cors });
@@ -114,53 +99,39 @@ Deno.serve(async (req) => {
     }
   }
 
-  // AI connection test (Settings) of one model. For the main model it uses what is typed,
-  // with empty fields falling back to the saved values; model_id tests a saved backup model.
-  if (body.action === "test_ai") {
-    let cfg: Row;
-    if (body.model_id) {
-      const { data: m } = await admin.from("ai_models").select("*").eq("id", body.model_id).eq("user_id", userId).maybeSingle();
-      if (!m) return json({ ok: false, error: "Model not found." });
-      cfg = { openai_base_url: m.base_url, openai_api_key: m.api_key, openai_model: m.model };
-    } else {
-      const { data: saved } = await admin.from("settings").select("*").eq("user_id", userId).maybeSingle();
-      cfg = { ...(saved ?? {}) };
+  // AI connection test (Settings) and Retry after the provider's limit was reached (dashboard card).
+  // The test uses what is typed in Settings; empty fields fall back to the saved values.
+  if (body.action === "test_ai" || body.action === "resume_ai") {
+    const { data: saved } = await admin.from("settings").select("*").eq("user_id", userId).maybeSingle();
+    const cfg: Row = { ...(saved ?? {}) };
+    if (body.action === "test_ai") {
       for (const k of ["openai_base_url", "openai_api_key", "openai_model"]) {
         const v = body.fields?.[k];
         if (typeof v === "string" && v.trim()) cfg[k] = v.trim();
       }
     }
     try {
-      if (!cfg.openai_api_key) throw new Error("Enter the API key first.");
-      await askModel(cfg, ...PING);
-    } catch (e) {
-      return json({ ok: false, error: errText(e, 400) });
-    }
-    const host = new URL(String(cfg.openai_base_url || "https://api.openai.com/v1")).host;
-    return json({ ok: true, message: `Connected to ${host}. Model ${cfg.openai_model} answered correctly.` });
-  }
-
-  // Retry after every model reached its limit (dashboard card). Resumes if any model answers.
-  if (body.action === "resume_ai") {
-    await Promise.all([
-      admin.from("settings").update({ main_limited_at: null, main_limit_message: null }).eq("user_id", userId),
-      admin.from("ai_models").update({ limited_at: null, limit_message: null }).eq("user_id", userId),
-    ]);
-    const cfg = await aiConfig(userId);
-    try {
-      if (!cfg?.openai_api_key) throw new Error("Add your AI API key in Settings.");
-      await askOpenAI(cfg, ...PING);
+      if (!cfg.openai_api_key) {
+        throw new Error(body.action === "test_ai" ? "Enter the API key first." : "Add your AI API key in Settings.");
+      }
+      await pingAI(cfg);
     } catch (e) {
       const error = errText(e, 400);
       // Still limited: stay paused and show the provider's latest message on the card.
-      await admin.from("settings")
-        .update({ ai_paused_at: cfg?.ai_paused_at ?? new Date().toISOString(), ai_pause_message: error })
-        .eq("user_id", userId);
+      if (body.action === "resume_ai") {
+        await admin.from("settings")
+          .update({ ai_paused_at: saved?.ai_paused_at ?? new Date().toISOString(), ai_pause_message: error })
+          .eq("user_id", userId);
+      }
       return json({ ok: false, error });
     }
-    // Websites that waited because of the pause are already due: the scheduler picks them up within 30 seconds.
-    await admin.from("settings").update({ ai_paused_at: null, ai_pause_message: null }).eq("user_id", userId);
-    return json({ ok: true });
+    if (body.action === "resume_ai") {
+      // Websites that waited because of the pause are already due: the scheduler picks them up within 30 seconds.
+      await admin.from("settings").update({ ai_paused_at: null, ai_pause_message: null }).eq("user_id", userId);
+      return json({ ok: true });
+    }
+    const host = new URL(String(cfg.openai_base_url || "https://api.openai.com/v1")).host;
+    return json({ ok: true, message: `Connected to ${host}. Model ${cfg.openai_model} answered correctly.` });
   }
 
   // Sleep time of one website, or of all of them (Settings). It takes effect from this moment:
@@ -290,7 +261,7 @@ const RETRYABLE = /^(AI provider error|The AI |Could not reach the AI|Timed out)
 // First try plus three automatic retries; after that the keyword is listed under Failed.
 const MAX_ATTEMPTS = 4;
 // The AI account has run out of quota or credit (the provider says so in its error text).
-const PROVIDER_LIMIT = /^AI provider error( \(402\)|.*(usage limit|limit has been reached|quota|insufficient (credit|balance|funds)|out of credit|billing|exceeded your current))/i;
+const PROVIDER_LIMIT = /^AI provider error.*(usage limit|limit has been reached|quota|insufficient (credit|balance|funds)|out of credit|billing|exceeded your current)/i;
 // Shown on articles held back while writing is paused (the dashboard reads this prefix).
 const PAUSED_NOTE = "AI provider limit reached. Paused until you click Retry on the dashboard.";
 
@@ -298,7 +269,7 @@ async function writeArticle(id: string) {
   const { data: a } = await admin.from("articles").select("*").eq("id", id).maybeSingle();
   if (!a || a.status !== "writing") return;
   const { data: site } = await admin.from("websites").select("*").eq("id", a.website_id).single();
-  const cfg = await aiConfig(a.user_id);
+  const { data: cfg } = await admin.from("settings").select("*").eq("user_id", a.user_id).maybeSingle();
   // Every update only applies while this run still owns the article. If you
   // cancel it (or it is retried), this run's updates stop having any effect.
   const set = (patch: Row) =>
@@ -798,44 +769,8 @@ async function searchAmazon(site: Row, keyword: string): Promise<Product[]> {
 
 // ------------------------------------------------------------------ OpenAI
 
-// A model that reached its limit is left alone this long before it is tried again.
-const LIMIT_REST_MS = 3600_000;
-
-/**
- * Asks the user's models in order. Only a "usage limit reached" answer moves on to the
- * next one; any other error is thrown as usual. If every model is out, the last limit
- * error is thrown, which pauses writing.
- */
 async function askOpenAI(cfg: Row, system: string, user: string): Promise<Row> {
-  const all: Row[] = cfg._models ?? [cfg];
-  const rested = all.filter((m) => !m.limited_at || Date.now() - Date.parse(m.limited_at) > LIMIT_REST_MS);
-  let limit: unknown;
-  for (const m of rested.length ? rested : all) {
-    try {
-      const answer = await askModel({ ...m, _usage: cfg._usage }, system, user);
-      if (m.limited_at) await markLimit(cfg.user_id, m, null);
-      return answer;
-    } catch (e) {
-      if (!PROVIDER_LIMIT.test(errText(e))) throw e;
-      limit = e;
-      await markLimit(cfg.user_id, m, errText(e));
-    }
-  }
-  throw limit;
-}
-
-/** Remembers (or forgets, with null) that a model reached its limit. */
-async function markLimit(userId: string, m: Row, message: string | null) {
-  m.limited_at = message ? new Date().toISOString() : null;
-  if (m.id) {
-    await admin.from("ai_models").update({ limited_at: m.limited_at, limit_message: message }).eq("id", m.id);
-  } else {
-    await admin.from("settings").update({ main_limited_at: m.limited_at, main_limit_message: message }).eq("user_id", userId);
-  }
-}
-
-/** One request to one model: OpenAI, Meta (https://api.meta.ai/v1) or any OpenAI-compatible provider. */
-async function askModel(cfg: Row, system: string, user: string): Promise<Row> {
+  // Works with OpenAI and any OpenAI-compatible provider (custom base URL).
   const base = String(cfg.openai_base_url || "https://api.openai.com/v1").trim().replace(/\/+$/, "");
   if (!/^https:\/\//i.test(base)) throw new Error("The AI API base URL in Settings must start with https://");
   // Time limit for one AI request. Requests are small now, so one that takes this
