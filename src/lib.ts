@@ -193,12 +193,6 @@ export async function testConnection(
   return r.ok ? { ok: true, text: r.data.message } : { ok: false, text: r.error };
 }
 
-/** Checks that a saved backup AI model answers. */
-export async function testBackupModel(modelId: string): Promise<{ ok: boolean; text: string }> {
-  const r = await callWriter({ action: "test_ai", model_id: modelId }, "Test failed.");
-  return r.ok ? { ok: true, text: r.data.message } : { ok: false, text: r.error };
-}
-
 /** An article's text: unpublished text from the app, a published post read live from its website. */
 export async function previewArticle(id: string): Promise<{ title?: string; html?: string; error?: string }> {
   const r = await callWriter({ action: "preview", article_id: id }, "Could not load the post.");
