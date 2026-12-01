@@ -10,6 +10,7 @@ const DEFAULT_BASE = "https://api.openai.com/v1";
 const PRESETS = [
   { name: "OpenAI", base: DEFAULT_BASE, model: "gpt-4o-mini" },
   { name: "Meta Muse", base: "https://api.meta.ai/v1", model: "muse-wonder-1.0" },
+  { name: "FreeModel", base: "https://freemodel.in/v1", model: "deepseek-v4-flash" },
 ];
 const META_MODELS = ["muse-wonder-1.0", "muse-spark-1.3", "muse-ember-1.0"];
 
@@ -99,7 +100,7 @@ export default function Settings() {
             </Button>
           ))}
         </div>
-        <Field label="API base URL" hint="OpenAI, Meta (https://api.meta.ai/v1) or any OpenAI-compatible provider">
+        <Field label="API base URL" hint="OpenAI, Meta, FreeModel or any OpenAI-compatible provider">
           <Input type="url" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} required pattern="https://.*" />
         </Field>
         <Field label="API key" hint="The key from the provider above">
