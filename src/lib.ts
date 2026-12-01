@@ -46,6 +46,7 @@ export type Site = {
   update_include_faq: boolean;
   update_next_run_at: string;
   update_cursor: string | null;
+  update_until?: string | null;
   update_remaining: number | null;
   update_error: string | null;
   updates_done: number;

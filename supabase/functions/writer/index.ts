@@ -561,6 +561,12 @@ async function updateNext(siteId: string) {
     return;
   }
 
+  // Only posts published before the updater started are rewritten; newer posts are left alone.
+  if (!site.update_until) {
+    site.update_until = new Date().toISOString();
+    await patchSite({ update_until: site.update_until });
+  }
+
   let articleId: string | null = null;
   try {
     // A failed update that you clicked Retry on goes first.
@@ -577,7 +583,7 @@ async function updateNext(siteId: string) {
     } else {
       const next = await wpNextOldPost(site);
       if (!next) {
-        // Every post has been handled: switch the updater off.
+        // Every post published before the updater started has been handled: switch it off.
         await patchSite({ update_enabled: false, update_remaining: 0, update_error: null });
         return;
       }
@@ -593,7 +599,7 @@ async function updateNext(siteId: string) {
       }).select("id").single();
       if (error) throw new Error(error.message);
       articleId = row.id;
-      const remaining = next.remaining - 1 - await handledAhead(siteId);
+      const remaining = next.remaining - 1 - await handledAhead(siteId, site.update_until);
       await patchSite({ update_cursor: next.post.date, update_remaining: Math.max(0, remaining), update_error: null });
     }
   } catch (e) {
@@ -612,29 +618,41 @@ async function updateNext(siteId: string) {
 const DATE_IN_URL = /\/(19|20)\d{2}\/\d{1,2}(\/|$)/;
 
 /**
- * Posts this app already handled that WordPress still lists as newer than the updater's
- * position: updated posts (their date is set to the day of the update, so they move to the
- * newest end) and new articles it published. They are subtracted from "Posts left".
+ * Posts this app already handled that are still inside the updater's range (newer than its
+ * position, older than its start): posts updated before a "Start over" (their date became the
+ * day of that update) and new articles it published before the start. They are subtracted
+ * from "Posts left". Posts updated since the start are dated after it and not in the range.
  */
-async function handledAhead(siteId: string): Promise<number> {
+async function handledAhead(siteId: string, until: string): Promise<number> {
   const [{ data: updated }, { count: published }] = await Promise.all([
-    admin.from("articles").select("wp_post_url").eq("website_id", siteId).eq("kind", "update").eq("status", "completed"),
+    admin.from("articles").select("wp_post_url")
+      .eq("website_id", siteId).eq("kind", "update").eq("status", "completed").lt("finished_at", until),
     admin.from("articles").select("id", { count: "exact", head: true })
-      .eq("website_id", siteId).eq("kind", "new").eq("status", "completed").eq("wp_status", "publish"),
+      .eq("website_id", siteId).eq("kind", "new").eq("status", "completed").eq("wp_status", "publish").lt("finished_at", until),
   ]);
   return (updated ?? []).filter((r) => !DATE_IN_URL.test(String(r.wp_post_url ?? ""))).length + (published ?? 0);
 }
 
-/** The oldest published post not handled by this app yet, plus how many are left from there. */
+/**
+ * The oldest published post not handled by this app yet, plus how many are left from there.
+ * Only posts published before the updater started (update_until) count.
+ */
 async function wpNextOldPost(site: Row): Promise<{ post: Row; remaining: number } | null> {
   const { api, headers } = wp(site);
+  // WordPress compares dates in the website's own time zone: read its offset from the newest post.
+  const probe = await wpFetch(`${api}/posts?status=publish&per_page=1&_fields=date,date_gmt`, { headers });
+  if (!probe.ok) throw new Error(await wpError(probe));
+  const [newest] = await probe.json();
+  if (!newest) return null;
+  const offset = Date.parse(newest.date + "Z") - Date.parse(newest.date_gmt + "Z");
+  const before = new Date(Date.parse(site.update_until) + offset).toISOString().slice(0, 19);
   let cursor: string | null = site.update_cursor ?? null;
   for (let round = 0; round < 10; round++) {
     // "after" is exclusive, so step one second back and skip the posts already handled.
     const after = cursor ? new Date(new Date(cursor + "Z").getTime() - 1000).toISOString().slice(0, 19) : null;
     const res = await wpFetch(
       `${api}/posts?status=publish&orderby=date&order=asc&per_page=20&_fields=id,date,link,slug,title` +
-        (after ? `&after=${encodeURIComponent(after)}` : ""),
+        `&before=${encodeURIComponent(before)}` + (after ? `&after=${encodeURIComponent(after)}` : ""),
       { headers },
     );
     if (!res.ok) throw new Error(await wpError(res));

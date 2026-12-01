@@ -348,10 +348,11 @@ function UpdatePanel({ site, onDone, confirm }: { site: Site; onDone: () => void
     confirm({
       title: "Start over from the oldest post?",
       message:
-        "The updater goes back to the very first post. Posts listed below as already updated are still skipped; clear the update history too if you want those rewritten again.",
+        "The updater goes back to the very first post. Posts listed below as already updated are still skipped; clear the update history too if you want those rewritten again.\n\n" +
+        "Posts published until now are included; posts published after this moment are left alone.",
       label: "Start over",
       busyLabel: "Resetting…",
-      run: () => save({ update_cursor: null }),
+      run: () => save({ update_cursor: null, update_until: null }),
     });
   }
 
@@ -367,6 +368,8 @@ function UpdatePanel({ site, onDone, confirm }: { site: Site; onDone: () => void
             Can…) become a full informational article; anything with "Best", "10 Best…", "Top 5…" or "Picks" — also
             as a question, like "Which Is the Best…" — becomes a money article with fresh Amazon products. The main
             keyword is taken from the post's URL. The URL never changes; the post date is set to the day of the update.
+            Only posts published before updating started are rewritten; when they are all done, the updater stops
+            by itself.
           </p>
         </div>
         <span className={`rounded-full px-2.5 py-1 text-xs font-medium ${site.update_enabled ? "bg-emerald-100 text-emerald-700" : "bg-slate-100 text-slate-600"}`}>
