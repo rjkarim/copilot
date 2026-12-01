@@ -593,7 +593,8 @@ async function updateNext(siteId: string) {
       }).select("id").single();
       if (error) throw new Error(error.message);
       articleId = row.id;
-      await patchSite({ update_cursor: next.post.date, update_remaining: Math.max(0, next.remaining - 1), update_error: null });
+      const remaining = next.remaining - 1 - await handledAhead(siteId);
+      await patchSite({ update_cursor: next.post.date, update_remaining: Math.max(0, remaining), update_error: null });
     }
   } catch (e) {
     // Could not even pick a post (for example the WordPress login failed): show why and try again later.
@@ -605,6 +606,23 @@ async function updateNext(siteId: string) {
   }
   if (articleId) await writeArticle(articleId);
   else await patchSite({ update_next_run_at: inSeconds(0) });
+}
+
+// A post address with a date in it (/2021/05/post-name/): such posts keep their date when updated.
+const DATE_IN_URL = /\/(19|20)\d{2}\/\d{1,2}(\/|$)/;
+
+/**
+ * Posts this app already handled that WordPress still lists as newer than the updater's
+ * position: updated posts (their date is set to the day of the update, so they move to the
+ * newest end) and new articles it published. They are subtracted from "Posts left".
+ */
+async function handledAhead(siteId: string): Promise<number> {
+  const [{ data: updated }, { count: published }] = await Promise.all([
+    admin.from("articles").select("wp_post_url").eq("website_id", siteId).eq("kind", "update").eq("status", "completed"),
+    admin.from("articles").select("id", { count: "exact", head: true })
+      .eq("website_id", siteId).eq("kind", "new").eq("status", "completed").eq("wp_status", "publish"),
+  ]);
+  return (updated ?? []).filter((r) => !DATE_IN_URL.test(String(r.wp_post_url ?? ""))).length + (published ?? 0);
 }
 
 /** The oldest published post not handled by this app yet, plus how many are left from there. */
@@ -645,7 +663,7 @@ async function wpNextOldPost(site: Row): Promise<{ post: Row; remaining: number 
  * it would change the URL.
  */
 function wpUpdatePost(site: Row, postId: number, title: string, content: string, excerpt: string, oldLink: string) {
-  const dateInUrl = /\/(19|20)\d{2}\/\d{1,2}(\/|$)/.test(oldLink);
+  const dateInUrl = DATE_IN_URL.test(oldLink);
   return wpSave(site, postId, {
     title, content, excerpt,
     ...(dateInUrl ? {} : { date_gmt: new Date().toISOString().slice(0, 19) }),
