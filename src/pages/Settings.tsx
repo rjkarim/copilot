@@ -5,10 +5,11 @@ import {
 import { Button, Card, ConfirmDialog, Field, Input, Notice, Select, type ConfirmRequest } from "../ui";
 
 type Saved = { openai_model: string; openai_base_url: string; has_openai_key: boolean; openai_key_hint: string | null };
-const DEFAULT_BASE = "https://api.openai.com/v1";
+const DEFAULT_BASE = "https://api.xkiro.com/v1";
+const DEFAULT_MODEL = "openai/gpt-6-luna";
 /** One-click starting points. Any other OpenAI-compatible provider can still be typed in. */
 const PRESETS = [
-  { name: "OpenAI", base: DEFAULT_BASE, model: "gpt-4o-mini" },
+  { name: "xkiro", base: DEFAULT_BASE, model: DEFAULT_MODEL },
   { name: "Meta Muse", base: "https://api.meta.ai/v1", model: "muse-wonder-1.0" },
   { name: "FreeModel", base: "https://freemodel.in/v1", model: "deepseek-v4-flash" },
 ];
@@ -17,7 +18,7 @@ const META_MODELS = ["muse-wonder-1.0", "muse-spark-1.3", "muse-ember-1.0"];
 export default function Settings() {
   const session = useSession();
   const [saved, setSaved] = useState<Saved | null>(null);
-  const [model, setModel] = useState("gpt-4o-mini");
+  const [model, setModel] = useState(DEFAULT_MODEL);
   const [baseUrl, setBaseUrl] = useState(DEFAULT_BASE);
   const [openaiKey, setOpenaiKey] = useState("");
   const [busy, setBusy] = useState(false);
@@ -56,7 +57,7 @@ export default function Settings() {
     setMsg(null);
     // The key is only sent when you typed a new value; empty means "keep".
     const patch: Record<string, string> = {
-      openai_model: model.trim() || "gpt-4o-mini",
+      openai_model: model.trim() || DEFAULT_MODEL,
       openai_base_url: baseUrl.trim().replace(/\/+$/, "") || DEFAULT_BASE,
       updated_at: new Date().toISOString(),
     };
@@ -100,14 +101,14 @@ export default function Settings() {
             </Button>
           ))}
         </div>
-        <Field label="API base URL" hint="OpenAI, Meta, FreeModel or any OpenAI-compatible provider">
+        <Field label="API base URL" hint="xkiro, Meta, FreeModel or any OpenAI-compatible provider">
           <Input type="url" value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} required pattern="https://.*" />
         </Field>
         <Field label="API key" hint="The key from the provider above">
           <Input type="password" value={openaiKey} onChange={(e) => setOpenaiKey(e.target.value)} autoComplete="off"
             placeholder={saved?.has_openai_key ? `•••••••• ${saved.openai_key_hint ?? ""} (saved)` : "sk-..."} />
         </Field>
-        <Field label="Model" hint="The exact model name your provider uses, e.g. gpt-4o-mini or openai/gpt-6-luna">
+        <Field label="Model" hint="The exact model name your provider uses, e.g. openai/gpt-6-luna or deepseek/deepseek-v4-flash-0731">
           <Input value={model} onChange={(e) => setModel(e.target.value)}
             list={baseUrl.includes("api.meta.ai") ? "meta-models" : undefined} />
           <datalist id="meta-models">
