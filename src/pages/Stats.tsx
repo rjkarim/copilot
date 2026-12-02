@@ -23,6 +23,8 @@ const RANGES = [
 
 const num = (n: number) => Math.round(n).toLocaleString("en-US");
 const avg = (total: number, count: number) => (count > 0 ? total / count : null);
+/** How many articles 1 million tokens produced (only articles that recorded their tokens count). */
+const perMillion = (articles: number, tokens: number) => (tokens > 0 ? (articles / tokens) * 1_000_000 : null);
 function duration(seconds: number | null) {
   if (seconds === null) return "—";
   const s = Math.round(seconds);
@@ -88,12 +90,19 @@ export default function Stats() {
     { label: `Avg time per ${noun}`, value: avg(sum("seconds_total"), completed), format: duration, note: kind === "new" ? "from start to WordPress draft" : "from picking the post to replacing it" },
     { label: `Avg words per ${noun}`, value: avg(sum("words_total"), completed), format: num, note: `${num(sum("words_total"))} words written` },
     { label: `Avg tokens per ${noun}`, value: avg(sum("tokens_total"), sum("tokens_articles")), format: num, note: `${num(sum("tokens_total"))} tokens used` },
+    {
+      label: `${kind === "new" ? "Articles" : "Posts updated"} per 1M tokens`,
+      value: perMillion(sum("tokens_articles"), sum("tokens_total")),
+      format: perDay,
+      note: `from ${num(sum("tokens_articles"))} ${noun}s with token counts`,
+    },
   ];
   const perSite = (rows ?? []).map((r) => ({
     name: r.website,
     perDay: r.completed / days,
     words: avg(r.words_total, r.completed),
     tokens: avg(r.tokens_total, r.tokens_articles),
+    perMillion: perMillion(r.tokens_articles, r.tokens_total),
     seconds: avg(r.seconds_total, r.completed),
     completed: r.completed,
     failed: r.failed,
@@ -134,7 +143,7 @@ export default function Stats() {
 
       {error && <Notice kind="error">{error}</Notice>}
 
-      <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-5">
         {tiles.map((t) => (
           <Card key={t.label} className="px-5 py-4">
             <div className="text-xs font-medium text-slate-500">{t.label}</div>
@@ -169,6 +178,7 @@ export default function Stats() {
               <th className="px-3 py-2.5 text-right">{lastHour ? "Last hour" : "Per 24 h"}</th>
               <th className="px-3 py-2.5 text-right">Avg words</th>
               <th className="px-3 py-2.5 text-right">Avg tokens</th>
+              <th className="px-3 py-2.5 text-right">Per 1M tokens</th>
               <th className="px-4 py-2.5 text-right">Avg time</th>
             </tr>
           </thead>
@@ -181,11 +191,12 @@ export default function Stats() {
                 <td className="px-3 py-2.5 text-right">{s.perDay >= 10 || Number.isInteger(s.perDay) ? num(s.perDay) : s.perDay.toFixed(1)}</td>
                 <td className="px-3 py-2.5 text-right">{s.words === null ? "—" : num(s.words)}</td>
                 <td className="px-3 py-2.5 text-right">{s.tokens === null ? "—" : num(s.tokens)}</td>
+                <td className="px-3 py-2.5 text-right">{s.perMillion === null ? "—" : perDay(s.perMillion)}</td>
                 <td className="px-4 py-2.5 text-right">{duration(s.seconds)}</td>
               </tr>
             ))}
             {rows && rows.length === 0 && (
-              <tr><td colSpan={7} className="px-4 py-8 text-center text-slate-500">Add a website to see statistics.</td></tr>
+              <tr><td colSpan={8}className="px-4 py-8 text-center text-slate-500">Add a website to see statistics.</td></tr>
             )}
           </tbody>
         </table>
