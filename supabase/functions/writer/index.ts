@@ -255,17 +255,14 @@ async function applySleep(siteId: string, kind: "new" | "update", seconds: numbe
   return error?.message ?? null;
 }
 
-// Errors that are retried automatically: anything from the AI provider, timeouts,
-// and dropped network connections (to the AI, Amazon or WordPress).
-const RETRYABLE = /^(AI provider error|The AI |Could not reach the AI|Timed out)|error sending request|connection closed|connection reset|network error|fetch failed/i;
-// First try plus three automatic retries; after that the keyword is listed under Failed.
-const MAX_ATTEMPTS = 4;
+// Errors only you can fix (a missing setting): listed under Failed straight away, never retried.
+const NEEDS_YOU = /^(Add your AI API key|This website has no Amazon tracking ID)/i;
+// Every other error is retried: first right away (no sleep), this many times...
+const QUICK_RETRIES = 5;
+// ...then every 5 minutes, for as long as it takes, until you stop it (stop updating, pause or delete).
+const SLOW_RETRY_SECONDS = 300;
 // The AI account has run out of quota or credit (the provider says so in its error text).
 const PROVIDER_LIMIT = /^AI provider error.*(usage limit|limit has been reached|quota|insufficient (credit|balance|funds)|out of credit|billing|exceeded your current)/i;
-// The AI provider is only busy (too many requests at once, peak load, dropped stream): wait and go on.
-const BUSY = /^AI provider error.*(too many requests|at the same time|peak capacity|temporarily|overloaded|stream was interrupted|try again later|rate limit)/i;
-// How many times a busy provider may put an article back without using up one of its attempts.
-const MAX_BUSY_RETRIES = 8;
 // Shown on articles held back while writing is paused (the dashboard reads this prefix).
 const PAUSED_NOTE = "AI provider limit reached. Paused until you click Retry on the dashboard.";
 
@@ -289,7 +286,8 @@ async function writeArticle(id: string) {
     return data?.status === "writing" && data.attempts === a.attempts;
   };
   let cancelled = false;
-  // Set when the normal sleep time should not apply: 30 before an automatic retry, 0 after a deleted keyword.
+  // Set when the normal sleep time should not apply. The sleep time is only for completed articles:
+  // 0 before a quick retry, after a failure or a deleted keyword; 300 between slow retries.
   let waitSeconds: number | null = null;
   // "update" = rewrite an existing WordPress post in place; "new" = create a post.
   const isUpdate = a.kind === "update";
@@ -364,7 +362,7 @@ async function writeArticle(id: string) {
       ? await wpUpdatePost(site, Number(a.wp_post_id), title, html, excerpt, String(a.wp_post_url ?? ""))
       : await wpCreatePost(site, title, html, excerpt, a.wp_category_id, a.keyword);
     await set({
-      status: "completed", step: "Done", progress: 100, error: null, content_html: null, ai_parts: null, busy_retries: 0,
+      status: "completed", step: "Done", progress: 100, error: null, content_html: null, ai_parts: null,
       wp_post_id: post.id, wp_post_url: post.link, wp_status: post.status,
       finished_at: new Date().toISOString(),
     });
@@ -396,25 +394,23 @@ async function writeArticle(id: string) {
         .eq("user_id", a.user_id);
       await hold(message, unpublished);
       waitSeconds = 0;
-    } else if (BUSY.test(message) && Number(a.busy_retries ?? 0) < MAX_BUSY_RETRIES) {
-      // The provider is only busy: back into the queue in a minute, keeping every finished part.
-      // This does not use up one of the 4 attempts.
+    } else if (!NEEDS_YOU.test(message)) {
+      // Back into the queue, keeping every part already written. The sleep time is NOT used:
+      // the first 5 retries start right away, after that one try every 5 minutes until it works
+      // or you stop it. a.attempts counts the tries so far (the first try is 1).
+      const quick = a.attempts <= QUICK_RETRIES;
       await set({
         status: "queued", step: null, progress: 0, finished_at: null, ...unpublished,
-        attempts: Math.max(0, a.attempts - 1), busy_retries: Number(a.busy_retries ?? 0) + 1,
-        error: `The AI provider is busy. Trying again in 60 seconds; the parts already written are kept. Last error: ${message}`.slice(0, 600),
+        error: (quick
+          ? `Retrying now (retry ${a.attempts} of ${QUICK_RETRIES}). Last error: ${message}`
+          : `${QUICK_RETRIES} quick retries did not work. Trying again every 5 minutes until it works or you stop it (try ${a.attempts + 1}). Last error: ${message}`
+        ).slice(0, 600),
       });
-      waitSeconds = 60;
-    } else if (RETRYABLE.test(message) && a.attempts < MAX_ATTEMPTS) {
-      // AI errors and timeouts are usually temporary: put it back in the queue and try again in 30 seconds.
-      await set({
-        status: "queued", step: null, progress: 0, finished_at: null, ...unpublished,
-        error: `Retrying automatically in 30 seconds (attempt ${a.attempts + 1} of ${MAX_ATTEMPTS}). Last error: ${message}`.slice(0, 600),
-      });
-      waitSeconds = 30;
+      waitSeconds = quick ? 0 : SLOW_RETRY_SECONDS;
     } else {
-      // busy_retries starts again from 0, so a Retry click gets the full allowance again.
-      await set({ status: "failed", step: null, error: message, finished_at: new Date().toISOString(), busy_retries: 0, ...unpublished });
+      // A missing setting: listed under Failed. No sleep, so the next keyword starts at once.
+      await set({ status: "failed", step: null, error: message, finished_at: new Date().toISOString(), ...unpublished });
+      waitSeconds = 0;
     }
   } finally {
     // Sleep time: this website's next keyword may not start before this moment.
@@ -631,7 +627,8 @@ async function updateNext(siteId: string) {
     // Could not even pick a post (for example the WordPress login failed): show why and try again later.
     await patchSite({
       update_error: errText(e, 400),
-      update_next_run_at: inSeconds(Math.max(60, site.update_sleep_seconds)),
+      // Not the sleep time (that is only for completed posts): try again in a minute.
+      update_next_run_at: inSeconds(60),
     });
     return;
   }
