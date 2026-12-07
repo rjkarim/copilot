@@ -4,7 +4,9 @@ import {
 } from "../lib";
 import { Button, Card, ConfirmDialog, Field, Input, Notice, Select, type ConfirmRequest } from "../ui";
 
-type Saved = { openai_model: string; openai_base_url: string; has_openai_key: boolean; openai_key_hint: string | null };
+type Saved = {
+  openai_model: string; openai_base_url: string; has_openai_key: boolean; openai_key_hint: string | null; ai_max_parallel: number;
+};
 const DEFAULT_BASE = "https://api.xkiro.com/v1";
 const DEFAULT_MODEL = "openai/gpt-6-luna";
 /** One-click starting points. Any other OpenAI-compatible provider can still be typed in. */
@@ -21,6 +23,7 @@ export default function Settings() {
   const [model, setModel] = useState(DEFAULT_MODEL);
   const [baseUrl, setBaseUrl] = useState(DEFAULT_BASE);
   const [openaiKey, setOpenaiKey] = useState("");
+  const [parallel, setParallel] = useState("30");
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
 
@@ -39,13 +42,14 @@ export default function Settings() {
 
   async function load() {
     const { data, error } = await supabase.from("settings")
-      .select("openai_model,openai_base_url,has_openai_key,openai_key_hint").maybeSingle();
+      .select("openai_model,openai_base_url,has_openai_key,openai_key_hint,ai_max_parallel").maybeSingle();
     if (error || !data) {
       return setMsg({ kind: "error", text: error?.message ?? "Settings row not found. Run the database setup SQL (README.md)." });
     }
     setSaved(data);
     setModel(data.openai_model);
     setBaseUrl(data.openai_base_url);
+    setParallel(String(data.ai_max_parallel ?? 30));
   }
   useEffect(() => {
     load();
@@ -56,7 +60,8 @@ export default function Settings() {
     setBusy(true);
     setMsg(null);
     // The key is only sent when you typed a new value; empty means "keep".
-    const patch: Record<string, string> = {
+    const patch: Record<string, string | number> = {
+      ai_max_parallel: Math.min(500, Math.max(3, Math.round(Number(parallel)) || 30)),
       openai_model: model.trim() || DEFAULT_MODEL,
       openai_base_url: baseUrl.trim().replace(/\/+$/, "") || DEFAULT_BASE,
       updated_at: new Date().toISOString(),
@@ -114,6 +119,10 @@ export default function Settings() {
           <datalist id="meta-models">
             {META_MODELS.map((m) => <option key={m} value={m} />)}
           </datalist>
+        </Field>
+        <Field label="AI requests at the same time"
+          hint={`Each article sends up to 3 requests at once, so about ${Math.max(1, Math.floor((Number(parallel) || 30) / 3))} articles write at the same time across all websites. Lower it if the provider says "too many requests".`}>
+          <Input type="number" min={3} max={500} className="w-44" value={parallel} onChange={(e) => setParallel(e.target.value)} />
         </Field>
         <div className="space-y-2">
           <Button type="button" variant="ghost" onClick={runTest} disabled={test === "testing"}>

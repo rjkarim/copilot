@@ -262,6 +262,10 @@ const RETRYABLE = /^(AI provider error|The AI |Could not reach the AI|Timed out)
 const MAX_ATTEMPTS = 4;
 // The AI account has run out of quota or credit (the provider says so in its error text).
 const PROVIDER_LIMIT = /^AI provider error.*(usage limit|limit has been reached|quota|insufficient (credit|balance|funds)|out of credit|billing|exceeded your current)/i;
+// The AI provider is only busy (too many requests at once, peak load, dropped stream): wait and go on.
+const BUSY = /^AI provider error.*(too many requests|at the same time|peak capacity|temporarily|overloaded|stream was interrupted|try again later|rate limit)/i;
+// How many times a busy provider may put an article back without using up one of its attempts.
+const MAX_BUSY_RETRIES = 8;
 // Shown on articles held back while writing is paused (the dashboard reads this prefix).
 const PAUSED_NOTE = "AI provider limit reached. Paused until you click Retry on the dashboard.";
 
@@ -314,13 +318,24 @@ async function writeArticle(id: string) {
     // A retry after a failed WordPress upload reuses the text already written.
     if (!html) {
       if (!cfg?.openai_api_key) throw new Error("Add your AI API key in Settings.");
+      // AI answers already paid for in an earlier attempt are reused; each new one is saved as it arrives.
+      cfg._parts = a.ai_parts && typeof a.ai_parts === "object" ? a.ai_parts : {};
+      cfg._savePart = (key: string, value: unknown) =>
+        admin.rpc("save_ai_part", { p_article: id, p_key: key, p_value: value });
 
       let products: Product[] = [];
       if (a.type === "review") {
         await set({ step: "Finding Amazon products", progress: 15 });
         if (!site.tracking_id) throw new Error("This website has no Amazon tracking ID. Edit the website and add one.");
-        products = await searchAmazon(site, searchKeyword);
+        // The same products as in the earlier attempt, so the saved AI answers still fit.
+        const productsKey = `products:${searchKeyword}`;
+        const saved = cfg._parts[productsKey];
+        products = Array.isArray(saved) && saved.length ? saved : await searchAmazon(site, searchKeyword);
         if (products.length === 0) throw new Error(`Amazon returned no products for "${searchKeyword}".`);
+        if (!saved) {
+          cfg._parts[productsKey] = products;
+          await cfg._savePart(productsKey, products);
+        }
       }
 
       const report: Report = (step, progress) => set({ step, progress });
@@ -349,7 +364,7 @@ async function writeArticle(id: string) {
       ? await wpUpdatePost(site, Number(a.wp_post_id), title, html, excerpt, String(a.wp_post_url ?? ""))
       : await wpCreatePost(site, title, html, excerpt, a.wp_category_id, a.keyword);
     await set({
-      status: "completed", step: "Done", progress: 100, error: null, content_html: null,
+      status: "completed", step: "Done", progress: 100, error: null, content_html: null, ai_parts: null, busy_retries: 0,
       wp_post_id: post.id, wp_post_url: post.link, wp_status: post.status,
       finished_at: new Date().toISOString(),
     });
@@ -381,6 +396,15 @@ async function writeArticle(id: string) {
         .eq("user_id", a.user_id);
       await hold(message, unpublished);
       waitSeconds = 0;
+    } else if (BUSY.test(message) && Number(a.busy_retries ?? 0) < MAX_BUSY_RETRIES) {
+      // The provider is only busy: back into the queue in a minute, keeping every finished part.
+      // This does not use up one of the 4 attempts.
+      await set({
+        status: "queued", step: null, progress: 0, finished_at: null, ...unpublished,
+        attempts: Math.max(0, a.attempts - 1), busy_retries: Number(a.busy_retries ?? 0) + 1,
+        error: `The AI provider is busy. Trying again in 60 seconds; the parts already written are kept. Last error: ${message}`.slice(0, 600),
+      });
+      waitSeconds = 60;
     } else if (RETRYABLE.test(message) && a.attempts < MAX_ATTEMPTS) {
       // AI errors and timeouts are usually temporary: put it back in the queue and try again in 30 seconds.
       await set({
@@ -389,7 +413,8 @@ async function writeArticle(id: string) {
       });
       waitSeconds = 30;
     } else {
-      await set({ status: "failed", step: null, error: message, finished_at: new Date().toISOString(), ...unpublished });
+      // busy_retries starts again from 0, so a Retry click gets the full allowance again.
+      await set({ status: "failed", step: null, error: message, finished_at: new Date().toISOString(), busy_retries: 0, ...unpublished });
     }
   } finally {
     // Sleep time: this website's next keyword may not start before this moment.
@@ -805,7 +830,33 @@ async function searchAmazon(site: Row, keyword: string): Promise<Product[]> {
 
 // ------------------------------------------------------------------ OpenAI
 
+/** A short fingerprint of one AI request: the same request gives the same key in every attempt. */
+async function partKey(system: string, user: string): Promise<string> {
+  const bytes = await crypto.subtle.digest("SHA-1", new TextEncoder().encode(`${system}\n\u0000\n${user}`));
+  return "ai:" + Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Provider answers that mean "busy, try again soon".
+const BUSY_STATUS = new Set([429, 500, 502, 503, 504, 529]);
+// Seconds to wait before each new try while the provider is busy (about 1 minute in all).
+const BUSY_WAITS = [5, 10, 20, 30];
+
 async function askOpenAI(cfg: Row, system: string, user: string): Promise<Row> {
+  // Answered in an earlier attempt of this article: reuse it instead of paying for it again.
+  const key = cfg._parts ? await partKey(system, user) : "";
+  if (key && cfg._parts[key] && typeof cfg._parts[key] === "object") return cfg._parts[key];
+  const answer = await askOpenAIFresh(cfg, system, user);
+  if (key) {
+    cfg._parts[key] = answer;
+    // Saving must never fail the article: at worst the part is asked for again on a retry.
+    try {
+      await cfg._savePart?.(key, answer);
+    } catch { /* ignore */ }
+  }
+  return answer;
+}
+
+async function askOpenAIFresh(cfg: Row, system: string, user: string): Promise<Row> {
   // Works with OpenAI and any OpenAI-compatible provider (custom base URL).
   const base = String(cfg.openai_base_url || "https://api.openai.com/v1").trim().replace(/\/+$/, "");
   if (!/^https:\/\//i.test(base)) throw new Error("The AI API base URL in Settings must start with https://");
@@ -832,10 +883,12 @@ async function askOpenAI(cfg: Row, system: string, user: string): Promise<Row> {
       jsonMode = false;
       res = await call(jsonMode);
     }
-    // Rate limited (429): wait as long as the provider asks, then try again, up to 4 times.
-    for (let i = 0; i < 4 && res.status === 429; i++) {
-      const asked = Number(res.headers.get("retry-after")) || 2 + i * 3;
-      await new Promise((r) => setTimeout(r, (Math.min(asked, 20) + Math.random() * 2) * 1000));
+    // Busy (too many requests at once, peak load, server error): wait a little longer each time,
+    // or as long as the provider asks, then try again, up to 4 times. A refused request costs nothing.
+    for (let i = 0; i < BUSY_WAITS.length && BUSY_STATUS.has(res.status); i++) {
+      await res.body?.cancel();
+      const asked = Number(res.headers.get("retry-after")) || BUSY_WAITS[i];
+      await new Promise((r) => setTimeout(r, (Math.min(asked, 30) + Math.random() * 3) * 1000));
       res = await call(jsonMode);
     }
   } catch (e) {
@@ -886,20 +939,29 @@ type Report = (step: string, progress: number) => PromiseLike<unknown>;
 // An article is written as one short "plan" request followed by a few small
 // requests that run at the same time. This is far quicker than one huge request,
 // and a slow or failed part is retried on its own.
+// At most this many AI requests of one article run at the same time. The scheduler counts on it:
+// it lets ai_max_parallel / 3 articles write at once (see migration 018).
+const SECTIONS_AT_ONCE = 3;
+
 async function inParallel<T>(jobs: (() => Promise<T>)[], report: Report): Promise<T[]> {
   let done = 0;
-  return await Promise.all(jobs.map(async (job) => {
-    let out: T;
-    try {
-      out = await job();
-    } catch {
-      await new Promise((r) => setTimeout(r, 3000));
-      out = await job(); // one retry
+  let next = 0;
+  const out: T[] = new Array(jobs.length);
+  const worker = async () => {
+    while (next < jobs.length) {
+      const i = next++;
+      try {
+        out[i] = await jobs[i]();
+      } catch {
+        await new Promise((r) => setTimeout(r, 10_000));
+        out[i] = await jobs[i](); // one retry; parts that already succeeded are kept for the article's retry
+      }
+      done++;
+      await report(`Writing sections (${done}/${jobs.length})`, 45 + Math.round((33 * done) / jobs.length));
     }
-    done++;
-    await report(`Writing sections (${done}/${jobs.length})`, 45 + Math.round((33 * done) / jobs.length));
-    return out;
-  }));
+  };
+  await Promise.all(Array.from({ length: Math.min(SECTIONS_AT_ONCE, jobs.length) }, worker));
+  return out;
 }
 
 const para = (text: unknown) => (text ? `<p>${esc(String(text))}</p>\n` : "");
@@ -1028,8 +1090,11 @@ const TITLE_PATTERNS = [
   `"Our N Favorite <kw> for ..."`,
   `"N Must-Have <kw> for ..."`,
 ];
-function titlePattern(count: number): string {
-  const pick = TITLE_PATTERNS[Math.floor(Math.random() * TITLE_PATTERNS.length)];
+// Chosen from the keyword (not at random), so a retry sends the very same request and reuses its saved answer.
+function titlePattern(count: number, keyword: string): string {
+  let h = 0;
+  for (const ch of keyword) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  const pick = TITLE_PATTERNS[h % TITLE_PATTERNS.length];
   return pick.replace(/\bN\b/g, String(count));
 }
 
@@ -1058,7 +1123,7 @@ async function writeReview(
       `(no colour or size variants) and cover different needs or budgets. Best first. Keep each asin exactly.\n` +
       `Products: ${JSON.stringify(products.map((p) => facts(p, 4, 110)))}\n` +
       `JSON shape: {"title": string (creative, click-worthy and SEO-friendly, 50-60 characters including spaces, every word capitalised; ` +
-      `it MUST contain the number ${count} and the keyword, and it MUST follow this pattern: ${titlePattern(count)} ` +
+      `it MUST contain the number ${count} and the keyword, and it MUST follow this pattern: ${titlePattern(count, keyword)}` +
       `Fill the "..." with a specific benefit, use or audience that fits these products; do not repeat a word such as "Best" twice. ` +
       `The title must read as correct, natural English: after a number greater than 1 make the keyword's product noun plural ` +
       `("5 Best Tankless Water Heaters for RV", not "5 Best Tankless Water Heater for RV") and drop words like "reviews" from the keyword; ` +
