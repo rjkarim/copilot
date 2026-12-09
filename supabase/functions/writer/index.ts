@@ -55,6 +55,20 @@ Deno.serve(async (req) => {
     return json({ ok: true }, 202);
   }
 
+  // One-off repair (worker secret only): removes HTML tags that show as text in posts already published.
+  if (body.action === "clean_tags") {
+    if (!WORKER_SECRET || req.headers.get("x-worker-secret") !== WORKER_SECRET) {
+      return json({ ok: false, error: "Unauthorized" }, 401);
+    }
+    const { data: site } = await admin.from("websites").select("*").eq("id", String(body.website_id)).maybeSingle();
+    if (!site) return json({ ok: false, error: "Website not found." });
+    try {
+      return json({ ok: true, site: site.name, ...await cleanVisibleTags(site, Boolean(body.dry_run)) });
+    } catch (e) {
+      return json({ ok: false, site: site.name, error: errText(e) });
+    }
+  }
+
   const token = (req.headers.get("Authorization") ?? "").replace(/^Bearer\s+/i, "");
   const { data: auth } = await admin.auth.getUser(token);
   if (!auth?.user) return json({ ok: false, error: "Please log in again." }, 401);
@@ -1258,6 +1272,69 @@ async function wpFetch(url: string, init: RequestInit = {}): Promise<Response> {
   throw new Error("WordPress redirected too many times. Check the website URL (https:// and www).");
 }
 
+/**
+ * Post HTML with visible tags removed: "&lt;h3&gt;keyword&lt;/h3&gt; The ..." (stored escaped, so it
+ * shows as text) loses the heading, and any other escaped tag (&lt;strong&gt;) is removed.
+ * Real HTML tags and text like "&lt; 20 lb" are not touched.
+ */
+function removeVisibleTags(html: string): string {
+  const escTag = /&lt;\/?[a-z][a-z0-9]*\b(?:(?!&gt;)[^<])*&gt;/gi;
+  const escHeading = /&lt;h([1-6])\b(?:(?!&gt;)[^<])*&gt;[^<]*?&lt;\/h\1\s*&gt;/gi;
+  const strip = (x: string) => x.replace(escTag, " ").replace(/[ \t]{2,}/g, " ").trim();
+  // Each piece of text between real tags (one paragraph or list item) is cleaned on its own:
+  // a heading is dropped only when other text is left there, otherwise its words are kept.
+  return html.replace(/>([^<]+)</g, (whole, text: string) => {
+    if (!/&lt;\/?[a-z]/i.test(text)) return whole;
+    return ">" + (strip(text.replace(escHeading, " ")) || strip(text)) + "<";
+  });
+}
+
+/** Finds this website's posts and drafts with visible tags and saves them cleaned (content only, date unchanged). */
+async function cleanVisibleTags(site: Row, dryRun: boolean) {
+  const { api, headers } = wp(site);
+  const ids = new Set<number>();
+  for (const term of ["&lt;/", "&lt;h"]) {
+    for (let page = 1; page <= 50; page++) {
+      const res = await wpFetch(
+        `${api}/posts?status=publish,draft,future,pending&per_page=100&page=${page}&_fields=id&search=${encodeURIComponent(term)}`,
+        { headers },
+      );
+      if (res.status === 400) break; // past the last page
+      if (!res.ok) throw new Error(await wpError(res));
+      const rows: Row[] = await res.json();
+      rows.forEach((r) => ids.add(Number(r.id)));
+      if (rows.length < 100) break;
+    }
+  }
+  let fixed = 0;
+  const failed: string[] = [];
+  const samples: string[] = [];
+  const started = Date.now();
+  let left = 0;
+  for (const id of ids) {
+    if (Date.now() - started > 110_000) { left++; continue; } // run again for the rest
+    try {
+      const res = await wpFetch(`${api}/posts/${id}?context=edit&_fields=id,content`, { headers });
+      if (!res.ok) throw new Error(await wpError(res));
+      const raw = String((await res.json())?.content?.raw ?? "");
+      const clean = removeVisibleTags(raw);
+      if (clean === raw) continue;
+      if (dryRun && samples.length < 4) {
+        const at = raw.search(/&lt;\/?[a-z]/i);
+        samples.push(`${id}: …${raw.slice(Math.max(0, at - 80), at + 160)}…`);
+      }
+      if (!dryRun) {
+        const save = await wpFetch(`${api}/posts/${id}`, { method: "POST", headers, body: JSON.stringify({ content: clean }) });
+        if (!save.ok) throw new Error(await wpError(save));
+      }
+      fixed++;
+    } catch (e) {
+      failed.push(`${id}: ${errText(e, 120)}`);
+    }
+  }
+  return { matched: ids.size, fixed, left, failed: failed.slice(0, 5), failed_count: failed.length, samples };
+}
+
 async function wpError(res: Response): Promise<string> {
   const data = await res.json().catch(() => null);
   return `WordPress replied ${res.status}: ${data?.message ?? "request failed"}`;
@@ -1348,7 +1425,22 @@ async function syncCounts(site: Row) {
 // ------------------------------------------------------------------ helpers
 
 function esc(s: string) {
-  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  const t = plainText(s);
+  return t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+/**
+ * Plain text from a field that should hold no markup. The AI sometimes puts HTML in it anyway
+ * (e.g. "<h3>swimmies for 2 year old</h3> The AEOCOO ..."), which would show as visible tags.
+ * A heading inside such a field is dropped (it repeats the keyword); any other tag is removed.
+ * Encoded tags (&lt;h3&gt;) are treated the same. A "<" not followed by a letter ("< 20 lb") is kept.
+ */
+function plainText(s: string): string {
+  const t = unesc(String(s ?? ""));
+  if (!/<\/?[a-z]/i.test(t)) return t;
+  const strip = (x: string) => x.replace(/<\/?[a-z][^>]*>/gi, " ").replace(/\s{2,}/g, " ").trim();
+  // The heading is dropped only when other text is left; a field that is all heading keeps its words.
+  const noHeadings = strip(t.replace(/<h[1-6]\b[^>]*>[\s\S]*?<\/h[1-6]>/gi, " "));
+  return noHeadings || strip(t);
 }
 // WordPress sends names like "Home &amp; Garden".
 function unesc(s: string) {
