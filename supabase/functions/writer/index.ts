@@ -852,11 +852,21 @@ const BUSY_STATUS = new Set([429, 500, 502, 503, 504, 529]);
 // Seconds to wait before each new try while the provider is busy (about 1 minute in all).
 const BUSY_WAITS = [5, 10, 20, 30];
 
-async function askOpenAI(cfg: Row, system: string, user: string): Promise<Row> {
+/**
+ * One AI request. `complete` checks that the answer has what the article needs (for example a plan
+ * with a title and products). Only a complete answer is saved for reuse: an incomplete one is
+ * asked for again right away, and on the next retry, instead of being reused forever.
+ */
+async function askOpenAI(cfg: Row, system: string, user: string, complete?: (answer: Row) => boolean): Promise<Row> {
   // Answered in an earlier attempt of this article: reuse it instead of paying for it again.
   const key = cfg._parts ? await partKey(system, user) : "";
-  if (key && cfg._parts[key] && typeof cfg._parts[key] === "object") return cfg._parts[key];
-  const answer = await askOpenAIFresh(cfg, system, user);
+  const saved = key ? cfg._parts[key] : null;
+  if (saved && typeof saved === "object" && (!complete || complete(saved))) return saved;
+  let answer = await askOpenAIFresh(cfg, system, user);
+  if (complete && !complete(answer)) {
+    answer = await askOpenAIFresh(cfg, system, user); // one more try straight away
+    if (!complete(answer)) throw new Error("The AI returned an incomplete article plan. Retry the keyword.");
+  }
   if (key) {
     cfg._parts[key] = answer;
     // Saving must never fail the article: at worst the part is asked for again on a retry.
@@ -1051,10 +1061,8 @@ async function writeInformative(cfg: Row, site: Row, keyword: string, withFaq: b
       `steps for a how-to; bullets for tips, signs, causes, pros and cons)}] ` +
       `(5-6 sections, no FAQ or conclusion; use at least one table, one bullets and one steps section), ` +
       (withFaq ? `"faq_heading": string, ` : "") + `"conclusion_heading": string}`,
+    (p) => Boolean(p.title) && Array.isArray(p.outline) && p.outline.length > 0,
   );
-  if (!plan.title || !Array.isArray(plan.outline) || plan.outline.length === 0) {
-    throw new Error("The AI returned an incomplete article plan. Retry the keyword.");
-  }
   const outline: Row[] = plan.outline.slice(0, 6);
   const formats = sectionFormats(outline);
   const context = `Article "${plan.title}", keyword "${keyword}", language ${site.language}. ` +
@@ -1147,8 +1155,8 @@ async function writeReview(
       (english ? "" : `"labels": {"product": string, "rating": string, "view_on_amazon": string, "check_price": string, "what_we_like": string, "what_could_be_improved": string} (these UI words in ${site.language}), `) +
       `"picks": [{"asin": string, "name": string (clean short product name with brand, max 65 characters), ` +
       `"best_for": string (max 6 words), "angle": string (max 18 words: what sets it apart from the other picks)}] (exactly ${count})}`,
+    (p) => Boolean(p.title) && Array.isArray(p.picks),
   );
-  if (!plan.title || !Array.isArray(plan.picks)) throw new Error("The AI returned an incomplete article plan. Retry the keyword.");
 
   const byAsin = new Map(products.map((p) => [p.asin, p]));
   const picks: { p: Product; r: Row }[] = [];
