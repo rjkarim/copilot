@@ -1178,6 +1178,17 @@ async function writeReview(
     picks.map((x, i) => `${i + 1}) ${x.r.name ?? x.p.title} - ${x.r.best_for ?? ""}`).join("; ") + "\n";
 
   // 2) Everything else at the same time: one small request per product, plus one for the closing parts.
+  // The whole article aims at 1,600-1,800 words (models tend to write a little over the ranges asked for).
+  // Only the product reviews are sized for that: the intro, buying guide, FAQ and conclusion keep their
+  // own sizes, and what is left is shared by the reviews.
+  const aroundReviews = 170 + 350 + (withFaq ? 250 : 0) + 75 + 40; // intro, buying guide, FAQ, conclusion, headings
+  const perPickLabels = 32; // product name, table row, buttons and list labels of one review
+  const perPick = Math.max(110, Math.min(260, Math.round((1730 - aroundReviews - perPickLabels * picks.length) / picks.length)));
+  const detailWords = Math.round(perPick * 0.42);
+  const likeCount = perPick >= 190 ? 4 : 3;
+  const closingWords = Math.max(22, perPick - detailWords - likeCount * 11 - 22);
+  const range = (n: number, spread: number) => `${Math.max(10, n - spread)}-${n + spread}`;
+
   const [intro, closing, ...reviews] = await inParallel<Row>([
     () => writeIntro(cfg, context, [
       "Describe the buyer's problem and who this guide is for, using the keyword naturally.",
@@ -1191,12 +1202,13 @@ async function writeReview(
         (withFaq ? FAQ_SHAPE : "") +
         `"conclusion_html": string (60-90 words: best overall pick, best alternative, and why)}`),
     ...picks.map((x) => () => askOpenAI(cfg, STYLE + REVIEW_RULES,
-      context + `Write the review of this one pick only (${x.r.angle ?? ""}).\n` +
-        `Facts: ${JSON.stringify(facts(x.p, 6, 200))}\n` +
-        `JSON shape: {"detail": string (ONE paragraph of plain text, 70-100 words: what it is, the features that matter and what they mean in use), ` +
-        `"likes": string[] (4-5 specific benefits, each a short sentence), ` +
-        `"improvements": string[] (2-3 honest drawbacks), ` +
-        `"closing": string (ONE paragraph of plain text, 35-55 words: who should buy it and who should skip it)}`)),
+      context + `Write the review of this one pick only (${x.r.angle ?? ""}). Be precise: every sentence gives a concrete fact ` +
+        `or what it means in use; no repetition, no filler, do not restate the product name.\n` +
+        `Facts: ${JSON.stringify(facts(x.p, 5, 160))}\n` +
+        `JSON shape: {"detail": string (ONE paragraph of plain text, ${range(detailWords, 8)} words: what it is and the features that matter in use), ` +
+        `"likes": string[] (exactly ${likeCount} specific benefits, max 12 words each), ` +
+        `"improvements": string[] (exactly 2 honest drawbacks, max 12 words each), ` +
+        `"closing": string (ONE paragraph of plain text, ${range(closingWords, 6)} words: who should buy it and who should skip it)}`)),
   ], report);
 
   // 3) Build the page.
