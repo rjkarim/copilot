@@ -358,8 +358,9 @@ async function writeArticle(id: string) {
       title = await fitTitle(cfg, capitalize(noYear(draft.title)), keyword);
       // Every article uses the H2 tag only once; each later heading moves one level down.
       html = capitalizeHeadings(singleH2(draft.html));
-      // Informative articles never carry an affiliate disclosure.
-      if (a.type !== "review") html = noDisclosure(html);
+      // Any disclosure the AI wrote is removed; money articles get one line at the very bottom.
+      html = noDisclosure(html);
+      if (a.type === "review") html += `\n<p><em>As an Amazon Associate I earn from qualifying purchases.</em></p>`;
       excerpt = draft.excerpt;
       await set({ title, word_count: countWords(html) });
       // Separate update: if the token columns are missing, the article itself is still saved.
@@ -563,7 +564,7 @@ function productKeyword(title: string): string {
   return words.join(" ") || title;
 }
 
-/** Removes any paragraph that is an affiliate disclosure (used for informative articles). */
+/** Removes any paragraph that is an affiliate disclosure (the AI must not write one; money articles get ours at the bottom). */
 function noDisclosure(html: string): string {
   const disclosure = /affiliate (fees|links?|commissions?)|earn (a )?(small )?(commission|fees?)|qualifying purchases|at no (additional|extra) cost to you|amazon associate/i;
   return html.replace(/<p[^>]*>[\s\S]*?<\/p>\s*/gi, (para) => (disclosure.test(para) ? "" : para));
@@ -946,7 +947,7 @@ const STYLE = [
   "SEO: use the exact keyword naturally in the first 100 words and once in a subheading; elsewhere use natural variations. Never stuff keywords.",
   "HTML fragments may use only: p, h3, ul, ol, li. No h1 or h2, links, images or markdown. Never bold or italicise anything: no strong, b, em or i tags, and never highlight the keyword.",
   "Titles never contain a year.",
-  "Never write an affiliate disclosure or disclaimer (for example 'we may earn affiliate fees' or 'as an Amazon Associate'); the page adds its own where needed.",
+  "Never write an affiliate disclosure or disclaimer (for example 'we may earn affiliate fees' or 'as an Amazon Associate').",
   "Reply with one JSON object only, in the requested shape.",
 ].join("\n");
 
@@ -1227,7 +1228,8 @@ async function writeReview(
     p.rating ? `${p.rating.toFixed(1)}/5${p.reviews ? ` (${p.reviews.toLocaleString("en-US")})` : ""}` : "";
   const anyRating = picks.some(({ p }) => p.rating);
 
-  let html = `<p><em>As an Amazon Associate I earn from qualifying purchases.</em></p>\n` + introHtml(intro);
+  // The affiliate disclaimer is added at the bottom of the article (see writeArticle).
+  let html = introHtml(intro);
 
   html += `<h2>${esc(String(plan.glance_heading || `Our Top ${picks.length} Picks at a Glance`))}</h2>\n` +
     `<table><tr><th></th><th>${esc(L.product)}</th>${anyRating ? `<th>${esc(L.rating)}</th>` : ""}<th></th></tr>` +
