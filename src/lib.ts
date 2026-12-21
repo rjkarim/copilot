@@ -37,6 +37,8 @@ export type Site = {
   amazon_version: string;
   has_amazon_keys: boolean;
   amazon_account_id: string | null;
+  /** Money articles use the Azon Lite plugin's shortcodes for the product table and reviews. */
+  power_saving: boolean;
   /** Products to review per new article. */
   product_count: number;
   // Old-post updater

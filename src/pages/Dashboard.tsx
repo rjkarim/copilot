@@ -227,7 +227,7 @@ export default function Dashboard() {
                   </a>
                 </div>
                 <span className="shrink-0 rounded-full bg-amber-50 px-2 py-0.5 text-xs font-medium text-amber-700">
-                  {s.tracking_id || "no tracking ID"}
+                  {s.power_saving ? "Power Saving" : s.tracking_id || "no tracking ID"}
                 </span>
               </div>
               <div className="grid grid-cols-4 gap-2 text-center">
@@ -238,7 +238,7 @@ export default function Dashboard() {
               </div>
               <LiveStatus site={s} />
               {s.wp_error && <Notice kind="error">WordPress: {s.wp_error}</Notice>}
-              {!s.has_amazon_keys && (
+              {!s.has_amazon_keys && !s.power_saving && (
                 <div className="text-xs text-amber-600">
                   No Amazon Creators API credentials yet — click Edit to add them (needed for review articles).
                 </div>
@@ -291,7 +291,7 @@ export default function Dashboard() {
                     <div className="text-xs text-slate-500">{s.url.replace(/^https?:\/\//, "")}</div>
                     {s.wp_error && <div className="mt-0.5 text-xs text-red-600">WordPress: {s.wp_error}</div>}
                   </td>
-                  <td className="px-3 py-3 text-slate-600">{s.tracking_id || "—"}</td>
+                  <td className="px-3 py-3 text-slate-600">{s.power_saving ? "Power Saving" : s.tracking_id || "—"}</td>
                   <td className="px-3 py-3 text-right tabular-nums">{s.wp_published ?? "—"}</td>
                   <td className="px-3 py-3 text-right tabular-nums">{s.wp_drafts ?? "—"}</td>
                   <td className="px-3 py-3 text-right tabular-nums">{s.queued}</td>

@@ -302,7 +302,7 @@ function ProductSetting({ site, onDone }: { site: Site; onDone: () => void }) {
   return (
     <NumberSetting
       label="Products to review per article" saved={site.product_count} min={1} max={10} fallback={5} onDone={onDone}
-      note={`Currently ${site.product_count ?? 5}. 10 are fetched from Amazon and the best are kept (1-10). Applies to all waiting keywords.`}
+      note={`Currently ${site.product_count ?? 5}. ${site.power_saving ? "Power Saving: this is the items number in the shortcodes" : "10 are fetched from Amazon and the best are kept"} (1-10). Applies to all waiting keywords.`}
       save={async (count) => {
         const { error } = await supabase.from("websites").update({ product_count: count }).eq("id", site.id);
         if (error) throw new Error(error.message);
@@ -416,7 +416,7 @@ function UpdatePanel({ site, onDone, confirm }: { site: Site; onDone: () => void
         <Field label="Sleep after each update (seconds)" hint="Example: 300 = wait 5 minutes before the next post">
           <Input type="number" min={0} value={sleep} onChange={(e) => setSleep(e.target.value)} />
         </Field>
-        <Field label="Products per money article" hint="10 are fetched from Amazon; the best ones are kept (1-10)">
+        <Field label="Products per money article" hint={site.power_saving ? "Power Saving: the items number in the shortcodes (1-10)" : "10 are fetched from Amazon; the best ones are kept (1-10)"}>
           <Input type="number" min={1} max={10} value={productCount} onChange={(e) => setProductCount(e.target.value)} />
         </Field>
         <label className="flex items-center gap-2 self-center text-sm text-slate-700">
@@ -511,7 +511,7 @@ function KeywordForm({ site, onDone }: { site: Site; onDone: () => void }) {
       <form onSubmit={submit} className="space-y-4">
         <div className="text-sm font-medium">Add keywords in bulk</div>
         {msg && <Notice kind={msg.kind}>{msg.text}</Notice>}
-        {type === "review" && (!site.tracking_id || !site.has_amazon_keys) && (
+        {type === "review" && !site.power_saving && (!site.tracking_id || !site.has_amazon_keys) && (
           <Notice kind="error">
             This website is missing its Amazon {!site.has_amazon_keys ? "Creators API credentials" : "tracking ID"}. Click
             Edit on this website in the dashboard before adding review keywords.

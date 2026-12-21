@@ -23,6 +23,8 @@ export default function WebsiteForm({ site, onClose }: { site?: Site; onClose: (
   const [acc, setAcc] = useState({ name: "", credential_id: "", credential_secret: "", version: "3.1" });
   const setA = (k: keyof typeof acc) => (e: { target: { value: string } }) => setAcc({ ...acc, [k]: e.target.value });
 
+  const [powerSaving, setPowerSaving] = useState(site?.power_saving ?? false);
+
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -76,7 +78,10 @@ export default function WebsiteForm({ site, onClose }: { site?: Site; onClose: (
 
     // A new Amazon account is saved first, so other websites can reuse it later.
     let amazonAccountId: string | null = accountId && accountId !== "new" ? accountId : null;
-    if (accountId === "new" && (acc.credential_id.trim() || acc.credential_secret.trim())) {
+    if (powerSaving) {
+      // The Amazon section is hidden: keep what the website already had, link nothing new.
+      amazonAccountId = site?.amazon_account_id ?? null;
+    } else if (accountId === "new" && (acc.credential_id.trim() || acc.credential_secret.trim())) {
       const saved = await addAmazonAccount({ ...acc, name: acc.name || `Amazon API (${f.name.trim()})` });
       if (!saved.id) return fail(saved.error ?? "Could not save the Amazon account.");
       amazonAccountId = saved.id;
@@ -90,6 +95,7 @@ export default function WebsiteForm({ site, onClose }: { site?: Site; onClose: (
       tracking_id: f.tracking_id.trim(),
       marketplace: f.marketplace,
       amazon_account_id: amazonAccountId,
+      power_saving: powerSaving,
     };
     // The password is only sent when a new value was typed; empty means "keep".
     if (f.wp_app_password.trim()) row.wp_app_password = f.wp_app_password.trim();
@@ -139,6 +145,29 @@ export default function WebsiteForm({ site, onClose }: { site?: Site; onClose: (
         </div>
         {testRow("wordpress", "Test WordPress connection", wpTest)}
 
+        <div className="space-y-2 border-t border-slate-200 pt-4">
+          <div className="text-sm font-semibold">Power Saving (optional)</div>
+          <label className="flex items-start gap-2 text-sm text-slate-700">
+            <input type="checkbox" checked={powerSaving} onChange={(e) => setPowerSaving(e.target.checked)}
+              className="mt-0.5 h-4 w-4 rounded border-slate-300 accent-indigo-600" />
+            <span>
+              Use Power Saving mode for this website
+              <span className="mt-0.5 block text-xs text-slate-500">
+                Saves AI tokens on money articles, new and updated: the AI writes only the intro and buying guide (and the
+                FAQ, if you include it). The product table and detailed reviews are added as Azon Lite shortcodes. No Amazon
+                API account or tracking ID is needed here.
+              </span>
+            </span>
+          </label>
+          {powerSaving && (
+            <Notice kind="info">
+              Install and activate the Azon Lite plugin on this website and set up its Amazon API and tracking ID there
+              first. Without it, visitors see the shortcode text instead of the products.
+            </Notice>
+          )}
+        </div>
+
+        {!powerSaving && <>
         <div className="border-t border-slate-200 pt-4">
           <div className="text-sm font-semibold">Amazon for this website</div>
           <p className="mt-0.5 text-xs text-slate-500">
@@ -190,6 +219,7 @@ export default function WebsiteForm({ site, onClose }: { site?: Site; onClose: (
           </Field>
         </div>
         {accountId !== "" && testRow("amazon", "Test Amazon connection", amzTest)}
+        </>}
 
         <div className="flex justify-end gap-2 border-t border-slate-200 pt-4">
           <Button type="button" variant="ghost" onClick={onClose}>Cancel</Button>

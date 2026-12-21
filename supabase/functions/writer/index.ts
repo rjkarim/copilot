@@ -336,7 +336,9 @@ async function writeArticle(id: string) {
         admin.rpc("save_ai_part", { p_article: id, p_key: key, p_value: value });
 
       let products: Product[] = [];
-      if (a.type === "review") {
+      // Power Saving: the Azon Lite plugin on the website shows the products, so no Amazon account is needed here.
+      const powerSaving = a.type === "review" && Boolean(site.power_saving);
+      if (a.type === "review" && !powerSaving) {
         await set({ step: "Finding Amazon products", progress: 15 });
         if (!site.tracking_id) throw new Error("This website has no Amazon tracking ID. Edit the website and add one.");
         // The same products as in the earlier attempt, so the saved AI answers still fit.
@@ -352,7 +354,9 @@ async function writeArticle(id: string) {
 
       const report: Report = (step, progress) => set({ step, progress });
       cfg._usage = { in: 0, out: 0 };
-      const draft = a.type === "review"
+      const draft = powerSaving
+        ? await writePowerSaving(cfg, site, keyword, searchKeyword, productCount, a.include_faq !== false, report)
+        : a.type === "review"
         ? await writeReview(cfg, site, keyword, products, productCount, a.include_faq !== false, report)
         : await writeInformative(cfg, site, keyword, a.include_faq !== false, report);
       title = await fitTitle(cfg, capitalize(noYear(draft.title)), keyword);
@@ -1259,6 +1263,61 @@ async function writeReview(
   if (withFaq) html += faqHtml(plan.faq_heading, closing.faq);
   html += `<h2>${esc(String(plan.conclusion_heading || "Final Verdict"))}</h2>\n${plain(closing.conclusion_html)}`;
   return { title: String(plan.title), html, excerpt: String(plan.meta_description ?? "") };
+}
+
+/** The [amazon ...] shortcode of the Azon Lite plugin; the plugin fills in the products on the website. */
+function amazonShortcode(layout: "table" | "list", keyword: string, items: number): string {
+  // Quotes, brackets and tags would break the shortcode.
+  const words = keyword.replace(/["\u201c\u201d\[\]<>]/g, " ").replace(/\s+/g, " ").trim();
+  return `[amazon layout="${layout}"${layout === "list" ? ' button="no"' : ""} min_rating="4" keywords="${words}" items="${items}"]`;
+}
+
+/**
+ * Power Saving money article: the AI writes only the title, intro, buying guide and (if chosen) the FAQ,
+ * in two requests. The product table and the detailed reviews are two plugin shortcodes.
+ */
+async function writePowerSaving(
+  cfg: Row, site: Row, keyword: string, searchKeyword: string, wanted: number, withFaq: boolean, report: Report,
+): Promise<Draft> {
+  const count = Math.max(1, Math.min(wanted, 10));
+  const rules = STYLE + REVIEW_RULES +
+    " The product list is added automatically and you do not see it: never name a brand, model or specific product.";
+  const context = `Product roundup of ${count} picks, keyword "${keyword}", language ${site.language}.\n`;
+
+  await report("Writing the intro and buying guide", 45);
+  const [top, closing] = await inParallel<Row>([
+    () => askOpenAI(cfg, rules,
+      context + `Write the title, the meta description and the introduction.\n` +
+        `The introduction is exactly 4 paragraphs of plain text, 35-50 words each (2-3 sentences), in this order:\n` +
+        `1. Describe the buyer's problem and who this guide is for, using the exact keyword once.\n` +
+        `2. Name the two or three factors that matter most when choosing this kind of product, and the most common buying mistake.\n` +
+        `3. Explain how these picks were chosen: from Amazon listings with a customer rating of about 4 stars or higher. Do not claim hands-on testing.\n` +
+        `4. Say in natural sentences what comes next: a quick comparison table, the detailed reviews and a buying guide.\n` +
+        `JSON shape: {"title": string (creative, click-worthy and SEO-friendly, 50-60 characters including spaces, every word capitalised; ` +
+        `it MUST contain the number ${count} and the keyword, and it MUST follow this pattern: ${titlePattern(count, keyword)}. ` +
+        `Fill the "..." with a specific benefit, use or audience; do not repeat a word such as "Best" twice. ` +
+        `Correct, natural English: after a number greater than 1 make the product noun plural and drop words like "reviews" from the keyword; ` +
+        `write abbreviations in capitals (UV, RV, LED, USB, TV)), ` +
+        `"meta_description": string (140-155 characters, includes the keyword and the number ${count}), ` +
+        `"paragraphs": string[] (exactly 4)}`,
+      (p) => Boolean(p.title) && Array.isArray(p.paragraphs) && p.paragraphs.length > 0),
+    () => askOpenAI(cfg, rules,
+      context + `Write the closing parts. The buying guide explains how to choose in general.\n` +
+        `JSON shape: {"buying_guide_heading": string, ` +
+        `"buying_guide_html": string (300-400 words; 3-4 h3 subsections on the factors that decide a good purchase)` +
+        (withFaq ? `, "faq_heading": string, ${FAQ_SHAPE.replace(/, $/, "")}` : "") + `}`,
+      (p) => Boolean(p.buying_guide_html)),
+  ], report);
+
+  // The headings already say "Top" and "Picks", so "best" and similar words are left out of the keyword.
+  const topic = esc(capitalize(productKeyword(keyword)));
+  const html = introHtml(top) +
+    `<h2>Our Top ${count} ${topic} Picks At A Glance</h2>\n\n${amazonShortcode("table", searchKeyword, count)}\n\n` +
+    // Becomes an H3: only the first H2 of an article stays an H2 (singleH2).
+    `<h2>Top ${count} ${topic}: Detailed Reviews</h2>\n\n${amazonShortcode("list", searchKeyword, count)}\n\n` +
+    `<h2>${esc(String(closing.buying_guide_heading || "Buying Guide"))}</h2>\n${plain(closing.buying_guide_html)}\n` +
+    (withFaq ? faqHtml(closing.faq_heading, closing.faq) : "");
+  return { title: String(top.title), html, excerpt: String(top.meta_description ?? "") };
 }
 
 // ------------------------------------------------------------------ WordPress
