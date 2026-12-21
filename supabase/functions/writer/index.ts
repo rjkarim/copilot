@@ -1269,7 +1269,7 @@ async function writeReview(
 function amazonShortcode(layout: "table" | "list", keyword: string, items: number): string {
   // Quotes, brackets and tags would break the shortcode.
   const words = keyword.replace(/["\u201c\u201d\[\]<>]/g, " ").replace(/\s+/g, " ").trim();
-  return `[amazon layout="${layout}"${layout === "list" ? ' button="no"' : ""} min_rating="4" keywords="${words}" items="${items}"]`;
+  return `[amazon layout="${layout}" min_rating="4" keywords="${words}" items="${items}"]`;
 }
 
 /**
