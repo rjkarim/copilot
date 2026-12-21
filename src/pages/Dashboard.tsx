@@ -20,16 +20,16 @@ export default function Dashboard() {
   const [syncing, setSyncing] = useState("");
   const [ask, setAsk] = useState<ConfirmRequest | null>(null);
   // Set while writing is paused because the AI provider refused requests (its quota or credit ran out).
-  const [aiLimit, setAiLimit] = useState<{ count: number; message: string } | null>(null);
+  const [aiLimit, setAiLimit] = useState<{ count: number; message: string; retryAt: string | null } | null>(null);
   const [resuming, setResuming] = useState(false);
   const [resumeError, setResumeError] = useState("");
 
   async function load() {
-    const { data: st } = await supabase.from("settings").select("ai_paused_at,ai_pause_message").maybeSingle();
+    const { data: st } = await supabase.from("settings").select("ai_paused_at,ai_pause_message,ai_retry_at").maybeSingle();
     if (st?.ai_paused_at) {
       const { count } = await supabase.from("articles").select("id", { count: "exact", head: true })
         .eq("status", "queued").like("error", "AI provider limit reached%");
-      setAiLimit({ count: count ?? 0, message: String(st.ai_pause_message ?? "") });
+      setAiLimit({ count: count ?? 0, message: String(st.ai_pause_message ?? ""), retryAt: st.ai_retry_at ?? null });
     } else {
       setAiLimit(null);
     }
@@ -154,8 +154,12 @@ export default function Dashboard() {
                 {aiLimit.count > 0
                   ? `${aiLimit.count} article${aiLimit.count === 1 ? " is" : "s are"} waiting. `
                   : ""}
-                Nothing is lost or marked Failed. Top up or upgrade your plan with the provider (or change the provider in
-                Settings), then click Retry to start creating content again.
+                Nothing is lost or marked Failed. The AI is tried again every 10 minutes
+                {aiLimit.retryAt && new Date(aiLimit.retryAt).getTime() > Date.now()
+                  ? ` (next try at ${new Date(aiLimit.retryAt).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })})`
+                  : ""}
+                , and writing continues by itself once it works. This warning stays until then. To fix it sooner, top up your
+                plan or change the model or provider in Settings, then click Retry.
               </p>
               {resumeError && <p className="font-medium">Still not working: {resumeError}</p>}
             </div>

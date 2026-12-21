@@ -4,6 +4,7 @@
 //  1. The database scheduler (x-worker-secret header):
 //       write       { article_id }  write one article and publish it to WordPress
 //       update_next { website_id }  rewrite the website's next oldest post
+//       auto_resume_ai { user_id }  every 10 minutes while the AI provider's limit is reached: try the AI again
 //  2. The logged-in user from the app (Authorization header):
 //       sync, categories, preview, test_wordpress, test_amazon, test_ai, resume_ai,
 //       set_sleep, set_sleep_all, clear_history
@@ -52,6 +53,15 @@ Deno.serve(async (req) => {
     EdgeRuntime.waitUntil(
       body.action === "write" ? writeArticle(String(body.article_id)) : updateNext(String(body.website_id)),
     );
+    return json({ ok: true }, 202);
+  }
+
+  // From the scheduler, every 10 minutes while a user is paused by the AI provider's limit.
+  if (body.action === "auto_resume_ai") {
+    if (!WORKER_SECRET || req.headers.get("x-worker-secret") !== WORKER_SECRET) {
+      return json({ ok: false, error: "Unauthorized" }, 401);
+    }
+    EdgeRuntime.waitUntil(autoResumeAI(String(body.user_id)));
     return json({ ok: true }, 202);
   }
 
@@ -134,14 +144,17 @@ Deno.serve(async (req) => {
       // Still limited: stay paused and show the provider's latest message on the card.
       if (body.action === "resume_ai") {
         await admin.from("settings")
-          .update({ ai_paused_at: saved?.ai_paused_at ?? new Date().toISOString(), ai_pause_message: error })
+          .update({
+            ai_paused_at: saved?.ai_paused_at ?? new Date().toISOString(), ai_pause_message: error,
+            ai_retry_at: inSeconds(LIMIT_RETRY_SECONDS),
+          })
           .eq("user_id", userId);
       }
       return json({ ok: false, error });
     }
     if (body.action === "resume_ai") {
       // Websites that waited because of the pause are already due: the scheduler picks them up within 30 seconds.
-      await admin.from("settings").update({ ai_paused_at: null, ai_pause_message: null }).eq("user_id", userId);
+      await endAIPause(userId);
       return json({ ok: true });
     }
     const host = new URL(String(cfg.openai_base_url || "https://api.openai.com/v1")).host;
@@ -277,8 +290,28 @@ const QUICK_RETRIES = 5;
 const SLOW_RETRY_SECONDS = 300;
 // The AI account has run out of quota or credit (the provider says so in its error text).
 const PROVIDER_LIMIT = /^AI provider error.*(usage limit|limit has been reached|quota|insufficient (credit|balance|funds)|out of credit|billing|exceeded your current)/i;
+// While that limit is reached, the scheduler tries the AI again this often (see migration 021).
+const LIMIT_RETRY_SECONDS = 600;
 // Shown on articles held back while writing is paused (the dashboard reads this prefix).
-const PAUSED_NOTE = "AI provider limit reached. Paused until you click Retry on the dashboard.";
+const PAUSED_NOTE = "AI provider limit reached. Tried again every 10 minutes; writing continues by itself once it works.";
+
+const endAIPause = (userId: string) =>
+  admin.from("settings").update({ ai_paused_at: null, ai_pause_message: null, ai_retry_at: null }).eq("user_id", userId);
+
+/** One tiny AI request: if it is answered the pause ends, otherwise the warning stays with the latest message. */
+async function autoResumeAI(userId: string) {
+  const { data: cfg } = await admin.from("settings").select("*").eq("user_id", userId).maybeSingle();
+  if (!cfg?.ai_paused_at) return;
+  try {
+    if (!cfg.openai_api_key) throw new Error("Add your AI API key in Settings.");
+    await pingAI(cfg);
+    await endAIPause(userId);
+  } catch (e) {
+    // Only while still paused: you may have fixed it in Settings in the meantime.
+    await admin.from("settings").update({ ai_pause_message: errText(e) })
+      .eq("user_id", userId).not("ai_paused_at", "is", null);
+  }
+}
 
 async function writeArticle(id: string) {
   const { data: a } = await admin.from("articles").select("*").eq("id", id).maybeSingle();
@@ -406,10 +439,12 @@ async function writeArticle(id: string) {
       waitSeconds = 0;
     } else if (PROVIDER_LIMIT.test(message)) {
       // The AI account itself is out of quota or credit. Stop ALL content creation for this user
-      // (the scheduler skips paused users) and let the dashboard show an error card with a Retry
-      // button. The flag is set before the article is put back so the dashboard sees it at once.
+      // (the scheduler skips paused users) and let the dashboard show a warning until the AI works
+      // again: it is tried every 10 minutes, or at once with the Retry button. The flag is set before the article is put back so the dashboard sees it at once.
       await admin.from("settings")
-        .update({ ai_paused_at: new Date().toISOString(), ai_pause_message: message })
+        .update({
+          ai_paused_at: new Date().toISOString(), ai_pause_message: message, ai_retry_at: inSeconds(LIMIT_RETRY_SECONDS),
+        })
         .eq("user_id", a.user_id);
       await hold(message, unpublished);
       waitSeconds = 0;
